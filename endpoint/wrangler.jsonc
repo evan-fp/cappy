@@ -1,0 +1,15 @@
+{
+  "name": "capture-endpoint",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-08",
+  "ai": { "binding": "AI" },
+  "send_email": [
+    { "name": "SEB", "destination_address": "you@example.com" }
+  ],
+  "vars": {
+    "FROM_ADDR": "capture@your-domain.example",
+    "TO_ADDR": "you@example.com"
+  },
+  "observability": { "enabled": true }
+  // Secret (not stored here): TOKEN  ->  wrangler secret put TOKEN
+}

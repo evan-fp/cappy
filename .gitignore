@@ -1,0 +1,8 @@
+# Never commit credentials
+firmware/capture/secrets.h
+secrets.h
+*.bak*
+.claude_patch/
+.wrangler/
+node_modules/
+.dev.vars

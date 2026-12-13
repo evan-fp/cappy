@@ -1,0 +1,6 @@
+# Cappy partition table (8 MB flash). Arduino IDE picks this up from the sketch folder.
+# Set Tools > Flash Size to 8MB. Keep Partition Scheme on Huge APP (its 3 MB app limit matches app0).
+# Name,  Type, SubType, Offset,   Size
+nvs,     data, nvs,     0x9000,   0x5000
+app0,    app,  factory, 0x10000,  0x300000
+clips,   data, 0x40,    0x310000, 0x4F0000
