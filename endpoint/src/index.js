@@ -1,5 +1,5 @@
 // Capture endpoint. Device POSTs audio with X-Token.
-// Replies at once, then transcribes (Whisper) and emails in the background.
+// Replies at once, then transcribes (Whisper large v3 turbo, English) and emails in the background.
 // Email: From "Cappy", subject = start of the transcript.
 import { EmailMessage } from "cloudflare:email";
 
@@ -30,12 +30,41 @@ async function sendMail(env, subject, body) {
   await env.SEB.send(new EmailMessage(env.FROM_ADDR, env.TO_ADDR, rawEmail(env.FROM_ADDR, env.TO_ADDR, subject, body)));
 }
 
+function toBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// Whisper sometimes "hears" a phrase looping in near-silence. Flag text that is mostly one repeat.
+function looksGarbled(text) {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length < 12) return false;
+  return new Set(words).size / words.length < 0.25;
+}
+
+async function transcribe(env, audio) {
+  try {
+    const r = await env.AI.run("@cf/openai/whisper-large-v3-turbo", {
+      audio: toBase64(audio), language: "en", vad_filter: true, condition_on_previous_text: false,
+    });
+    return (r.text || "").trim();
+  } catch (err) {
+    console.error("turbo failed, falling back", String(err));
+    const r = await env.AI.run("@cf/openai/whisper", { audio: [...new Uint8Array(audio)] });
+    return (r.text || "").trim();
+  }
+}
+
 async function transcribeAndEmail(env, audio) {
   try {
-    const result = await env.AI.run("@cf/openai/whisper", { audio: [...new Uint8Array(audio)] });
-    const body = result.text && result.text.trim() ? result.text.trim() : "(no speech detected)";
-    await sendMail(env, subjectFrom(body), body);
-    console.log("sent", audio.byteLength, "bytes");
+    const text = await transcribe(env, audio);
+    let body = text || "(no speech detected)";
+    let subject = subjectFrom(body);
+    if (text && looksGarbled(text)) { subject = "(garbled?) " + subject; body = "Whisper may have misheard silence or noise:\n\n" + body; }
+    await sendMail(env, subject, body);
+    console.log("sent", audio.byteLength, "bytes,", text.length, "chars");
   } catch (err) {
     console.error("transcribe/email failed", String(err));
     try { await sendMail(env, "Capture FAILED to transcribe", "Cappy uploaded " + audio.byteLength + " bytes but transcription or email failed: " + String(err)); }

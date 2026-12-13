@@ -21,6 +21,7 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_partition.h"
+#include "soc/usb_serial_jtag_struct.h"
 #include <atomic>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -69,6 +70,7 @@ static std::atomic<int> g_pending(0);       // clips queued or uploading
 static std::atomic<int> g_okCount(0), g_failCount(0);
 static volatile int g_lastCode = 0;
 static bool g_audioReady = false;
+static bool g_displayReady = false;
 static bool g_apsAdded = false;
 RTC_DATA_ATTR static int g_storedClips = 0; // clips waiting in flash (shown beside the arrow)
 
@@ -134,20 +136,18 @@ static void ampOn()  { if (!g_ampOn) { digitalWrite(AMP_EN, HIGH); g_ampOn = tru
 static void ampOff() { digitalWrite(AMP_EN, LOW); g_ampOn = false; }
 static void audioUp() {
   if (g_audioReady) return;
-  board_div.POWEER_Audio_ON();
-  g_railOnAt = millis();
-  delay(20);
+  if (!g_railOnAt) { board_div.POWEER_Audio_ON(); g_railOnAt = millis(); delay(20); }
   audio_bsp_init();
   audio_play_init();
-  pinMode(AMP_EN, OUTPUT); ampOff();         // codec open turns the amp on: off until a sound needs it
+  pinMode(AMP_EN, OUTPUT); digitalWrite(AMP_EN, g_ampOn ? HIGH : LOW);   // codec open turns the amp on; keep our state
   g_audioReady = true;
 }
 // Play notes and return once they have really left the speaker. The amp is off again after.
-static void playNotes(const Note* notes, int n) {
+static bool ampWarm() { return g_ampOn && millis() - max(g_ampOnAt, g_railOnAt) >= AMP_WARM_MS; }
+static void writeNotes(const Note* notes, int n, int tailBufs) {
   audioUp();
   ampOn();
-  uint32_t since = max(g_ampOnAt, g_railOnAt);
-  while (millis() - since < AMP_WARM_MS) delay(2);   // let the amp finish waking
+  while (!ampWarm()) delay(2);               // let the amp finish waking
   const int FR = 256;                        // frames per write
   static int16_t buf[FR * 2];
   memset(buf, 0, sizeof(buf));
@@ -174,7 +174,10 @@ static void playNotes(const Note* notes, int n) {
     }
   }
   memset(buf, 0, sizeof(buf));               // push the sound out with real silence (I2S holds ~90 ms)
-  for (int i = 0; i < 8; i++) audio_speaker_write(buf, sizeof(buf));
+  for (int i = 0; i < tailBufs; i++) audio_speaker_write(buf, sizeof(buf));
+}
+static void playNotes(const Note* notes, int n) {
+  writeNotes(notes, n, 8);                   // 128 ms of silence pushes the whole sound out
   delay(20);
   ampOff();
 }
@@ -314,6 +317,13 @@ static uint8_t* recordWav(size_t& outLen) {
   uint32_t t0 = millis();
   const uint32_t MIN_MS = 400;                // ignore a stop in the first moment
 
+  // Honest start: the chirp plays only after the mic has delivered audio.
+  audio_playback_read(stereo, 1024);          // 16 ms of audio: the mic is live
+  while (!ampWarm()) audio_playback_read(stereo, 1024);   // amp still waking: keep the mic flowing
+  writeNotes(SND_START, 1, 4);                // chirp: recording
+  audio_playback_read(stereo, STEREO_CHUNK);  // 128 ms while the chirp plays out: dropped
+  ampOff();                                   // amp off while recording
+
   int chunk = 0; bool ledOn = true;
   digitalWrite(LED_PIN, LOW);                 // recording: LED blinks ~2x a second
   while (got < maxWant) {
@@ -418,12 +428,12 @@ static void releaseHolds() {
 // the chip straight into that action. On battery or a wall charger nothing changes.
 RTC_NOINIT_ATTR static uint32_t g_usbWake;   // survives esp_restart()
 static const uint32_t USB_WAKE_GEAR = 0xCA990001, USB_WAKE_PWR = 0xCA990002;
+// A computer sends a USB start-of-frame every 1 ms, which moves this counter.
+// A wall charger sends none. (The core's isPlugged() never saw the Mac.)
 static bool usbHost() {
-#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
-  return HWCDC::isPlugged();
-#else
-  return false;
-#endif
+  uint32_t a = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+  delay(5);
+  return USB_SERIAL_JTAG.fram_num.sof_frame_index != a;
 }
 static void usbIdle() {
   uint32_t t0 = millis(); bool seen = false;
@@ -446,7 +456,7 @@ static void goToSleep() {
   pinMode(AMP_EN, OUTPUT); digitalWrite(AMP_EN, LOW);   // speaker amp held off in sleep (was floating)
   board_div.POWEER_Audio_OFF();
   board_div.POWEER_EPD_OFF();
-  g_audioReady = false;
+  g_audioReady = false; g_railOnAt = 0; g_ampOn = false;
   usbIdle();                                  // returns only when not plugged into a computer
   gpio_hold_en((gpio_num_t)EPD_PWR);
   gpio_hold_en((gpio_num_t)AUDIO_PWR);
@@ -462,6 +472,7 @@ static void goToSleep() {
 }
 
 static void displayOn() {
+  g_displayReady = true;
   board_div.POWEER_EPD_ON();
   delay(10);
   SPI.begin(EPD_SCLK, -1, EPD_MOSI, EPD_CS);
@@ -482,14 +493,31 @@ static void powerOff() {
 
 // ----------------------------- capture --------------------------------------
 // Record one clip, flash CAPTURED, and hand it to the upload task. Returns false on a mic/memory error.
-static bool captureOnce() {
+// The RECORDING screen draws on core 0 while the mic starts on core 1, so the
+// e-paper refresh (about half a second) doesn't delay recording.
+static volatile bool g_drawBusy = false;
+static void drawRecordingTask(void*) {
+  if (!g_displayReady) displayOn();
   showState("RECORDING", "press to stop", true, capy_recording);
+  g_drawBusy = false;
+  vTaskDelete(nullptr);
+}
+static void waitDraw() { while (g_drawBusy) delay(5); }
+static bool captureOnce() {
+  digitalWrite(LED_PIN, LOW);                 // LED on at once; screen follows
+  if (!g_railOnAt) { board_div.POWEER_Audio_ON(); g_railOnAt = millis(); }
+  ampOn();                                    // amp warms up while the codec starts
+  g_drawBusy = true;
+  if (xTaskCreatePinnedToCore(drawRecordingTask, "draw", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    g_drawBusy = false;
+    if (!g_displayReady) displayOn();
+    showState("RECORDING", "press to stop", true, capy_recording);
+  }
   audioUp();
-  playNotes(SND_START, 1);
-  { static int16_t junk[2048]; audio_playback_read(junk, sizeof(junk)); }  // drop mic audio that heard the chirp
   size_t len = 0;
-  uint8_t* wav = recordWav(len);
+  uint8_t* wav = recordWav(len);              // chirps once the mic is live
   digitalWrite(LED_PIN, HIGH);
+  waitDraw();
   if (!wav) {
     showState("MIC ERROR", "", false, capy_failed);
     ledBlink(2, 450, 300);
@@ -605,7 +633,7 @@ void setup() {
   }
 
   // Gear woke us -> capture, then send in the background with the home screen up.
-  displayOn();
+  // The display comes up inside captureOnce, alongside the mic.
   startUploader();
   captureOnce();
   enqueueStored();                         // anything left from earlier goes out too
