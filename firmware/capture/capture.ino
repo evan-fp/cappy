@@ -126,7 +126,6 @@ static int g_sentSlots[SLOT_COUNT]; static int g_sentSlotsN = 0;  // stored clip
 // Short tones made in code, played on the onboard speaker. The amp is switched on
 // only for the sound itself. Sounds play only from the main thread, never while recording.
 static const float SOUND_LEVEL = 0.40f;      // 0..1 of full scale; raise for louder
-static const int I2S_DRAIN_MS = 110;         // I2S DMA holds ~90 ms: wait this long before cutting the amp
 static uint32_t g_ampOnAt = 0; static bool g_ampOn = false;
 static void ampStart() { if (!g_ampOn) { digitalWrite(AMP_EN, HIGH); g_ampOn = true; g_ampOnAt = millis(); } }
 static void ampReady() { ampStart(); while (millis() - g_ampOnAt < 30) delay(1); }   // amp wake-up time
@@ -171,7 +170,11 @@ static void writeNotes(const Note* notes, int n) {
 // Play and wait until the sound has really left the speaker, then cut the amp.
 static void playNotes(const Note* notes, int n) {
   writeNotes(notes, n);
-  delay(I2S_DRAIN_MS);                       // I2S auto-clears to silence after the last sample
+  // Push real silence through after the sound. Waiting alone was not enough on the
+  // device: the tail of the sound only plays once more data follows it.
+  static int16_t quiet[256 * 2];
+  for (int i = 0; i < 8; i++) audio_speaker_write(quiet, sizeof(quiet));   // 128 ms
+  delay(20);
   ampOff();
 }
 static const Note SND_START[] = { {1200, 2000, 90} };                       // one rising chirp: recording
