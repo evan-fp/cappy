@@ -160,7 +160,7 @@ static void playNotes(const Note* notes, int n) {
     }
   }
   memset(buf, 0, sizeof(buf));               // flush silence so the I2S buffers don't loop a tone
-  for (int i = 0; i < 6; i++) audio_speaker_write(buf, sizeof(buf));
+  for (int i = 0; i < 3; i++) audio_speaker_write(buf, sizeof(buf));
   digitalWrite(AMP_EN, LOW);
 }
 static const Note SND_START[] = { {1320, 45}, {1760, 70} };            // quick rising chirp
@@ -298,6 +298,12 @@ static uint8_t* recordWav(size_t& outLen) {
   uint32_t t0 = millis();
   const uint32_t MIN_MS = 400;                // ignore a stop in the first moment
 
+  // Fast, honest start: read one small block to prove the mic is delivering audio,
+  // then chirp, then throw away what the mic heard during the chirp.
+  audio_playback_read(stereo, 1024);          // 16 ms of audio: the mic is live
+  playNotes(SND_START, 2);
+  audio_playback_read(stereo, STEREO_CHUNK);  // drop the chirp (128 ms)
+
   int chunk = 0; bool ledOn = true;
   digitalWrite(LED_PIN, LOW);                 // recording: LED blinks ~2x a second
   while (got < maxWant) {
@@ -414,7 +420,9 @@ static void goToSleep() {
   esp_deep_sleep_start();
 }
 
+static bool g_displayReady = false;
 static void displayOn() {
+  g_displayReady = true;
   board_div.POWEER_EPD_ON();
   delay(10);
   SPI.begin(EPD_SCLK, -1, EPD_MOSI, EPD_CS);
@@ -435,14 +443,29 @@ static void powerOff() {
 
 // ----------------------------- capture --------------------------------------
 // Record one clip, flash CAPTURED, and hand it to the upload task. Returns false on a mic/memory error.
-static bool captureOnce() {
+// The RECORDING screen draws on core 0 while the mic starts on core 1, so the
+// e-paper refresh (about half a second) no longer delays recording.
+static volatile bool g_drawBusy = false;
+static void drawRecordingTask(void*) {
+  if (!g_displayReady) displayOn();
   showState("RECORDING", "press to stop", true, capy_recording);
+  g_drawBusy = false;
+  vTaskDelete(nullptr);
+}
+static void waitDraw() { while (g_drawBusy) delay(5); }
+static bool captureOnce() {
+  digitalWrite(LED_PIN, LOW);                 // LED on at once; screen follows
+  g_drawBusy = true;
+  if (xTaskCreatePinnedToCore(drawRecordingTask, "draw", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
+    g_drawBusy = false;
+    if (!g_displayReady) displayOn();
+    showState("RECORDING", "press to stop", true, capy_recording);
+  }
   audioUp();
-  playNotes(SND_START, 2);
-  { static int16_t junk[2048]; audio_playback_read(junk, sizeof(junk)); }  // drop mic audio that heard the chirp
   size_t len = 0;
-  uint8_t* wav = recordWav(len);
+  uint8_t* wav = recordWav(len);              // chirps once the mic is live
   digitalWrite(LED_PIN, HIGH);
+  waitDraw();
   if (!wav) {
     showState("MIC ERROR", "", false, capy_failed);
     ledBlink(2, 450, 300);
@@ -510,7 +533,6 @@ static void runBackground() {
 void setup() {
   setCpuFrequencyMhz(80);                  // battery: 80 MHz is enough for audio, Wi-Fi and the display
   Serial.begin(115200);
-  delay(100);
   releaseHolds();
   pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, HIGH);
   pinMode(BOOT_BTN, INPUT_PULLUP);
@@ -523,6 +545,7 @@ void setup() {
   uint64_t st = (cause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status() : 0;
   bool gearWoke = st & (1ULL << BOOT_BTN);
   bool pwrWoke  = st & (1ULL << PWR_BTN);
+  if (gearWoke) digitalWrite(LED_PIN, LOW);  // instant feedback: LED on the moment we wake for a capture
 
   if (cause != ESP_SLEEP_WAKEUP_EXT1) {
     // Fresh power-on (after flashing or plugging in): show the home screen, then sleep.
@@ -548,7 +571,7 @@ void setup() {
   }
 
   // Gear woke us -> capture, then send in the background with the home screen up.
-  displayOn();
+  // The display comes up inside captureOnce, alongside the mic.
   startUploader();
   captureOnce();
   enqueueStored();                         // anything left from earlier goes out too
