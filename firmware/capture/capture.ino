@@ -43,10 +43,12 @@ static const int EPD_PWR = 6;     // active LOW
 static const int AUDIO_PWR = 42;  // active LOW
 static const int VBAT_PWR = 17;   // active HIGH, hold to stay on battery
 static const int LED_PIN = 3;     // active LOW
+static const int AMP_EN = 46;     // NS4150B speaker amp, active HIGH; on only while a sound plays
 static const int EPD_BUSY = 8, EPD_RST = 9, EPD_DC = 10, EPD_CS = 11, EPD_SCLK = 12, EPD_MOSI = 13;
 static const gpio_num_t BOOT_BTN = GPIO_NUM_0;
 static const gpio_num_t PWR_BTN  = GPIO_NUM_18;   // power button; long-press powers off
 static const int SAMPLE_RATE = 16000;
+struct Note { uint16_t hz; uint16_t ms; };   // one tone of a UI sound (defined early for Arduino's prototypes)
 
 WiFiMulti wifiMulti;
 board_power_bsp_t board_div(EPD_PWR, AUDIO_PWR, VBAT_PWR);
@@ -119,6 +121,51 @@ static void clearSlot(int i) { const esp_partition_t* p = clipPart(); if (p) esp
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 static Clip g_failed[8]; static int g_failedN = 0;          // fresh clips that didn't send
 static int g_sentSlots[SLOT_COUNT]; static int g_sentSlotsN = 0;  // stored clips that did
+
+// ----------------------------- sounds ---------------------------------------
+// Short tones made in code, played on the onboard speaker. The amp is switched on
+// only for the sound itself. Sounds play only from the main thread, never while recording.
+static const float SOUND_LEVEL = 0.30f;      // 0..1 of full scale; raise for louder
+static void audioUp() {
+  if (g_audioReady) return;
+  board_div.POWEER_Audio_ON();
+  delay(20);
+  audio_bsp_init();
+  audio_play_init();
+  pinMode(AMP_EN, OUTPUT); digitalWrite(AMP_EN, LOW);   // codec open turns the amp on: off until needed
+  g_audioReady = true;
+}
+static void playNotes(const Note* notes, int n) {
+  audioUp();
+  const int FR = 256;                        // frames per write
+  static int16_t buf[FR * 2];
+  digitalWrite(AMP_EN, HIGH);
+  delay(5);                                  // amp start-up
+  float phase = 0;
+  for (int k = 0; k < n; k++) {
+    int total = (int)notes[k].ms * SAMPLE_RATE / 1000;
+    int attack = SAMPLE_RATE / 200, release = total / 2;   // 5 ms in, soft half-note tail
+    float step = 2.0f * PI * notes[k].hz / SAMPLE_RATE;
+    for (int done = 0; done < total; ) {
+      int f = min(FR, total - done);
+      for (int i = 0; i < f; i++, done++) {
+        float env = 1.0f;
+        if (done < attack) env = (float)done / attack;
+        else if (done > total - release) env = (float)(total - done) / release;
+        int16_t v = (int16_t)(sinf(phase) * env * SOUND_LEVEL * 32767.0f);
+        phase += step; if (phase > 2.0f * PI) phase -= 2.0f * PI;
+        buf[i * 2] = v; buf[i * 2 + 1] = v;
+      }
+      audio_speaker_write(buf, f * 4);
+    }
+  }
+  memset(buf, 0, sizeof(buf));               // flush silence so the I2S buffers don't loop a tone
+  for (int i = 0; i < 6; i++) audio_speaker_write(buf, sizeof(buf));
+  digitalWrite(AMP_EN, LOW);
+}
+static const Note SND_START[] = { {1320, 45}, {1760, 70} };            // quick rising chirp
+static const Note SND_SENT[]  = { {1568, 70}, {2093, 160} };           // soft rising ding
+static const Note SND_FAIL[]  = { {660, 120}, {440, 220} };            // low falling tone
 
 static void ledBlink(int n, int onMs, int offMs) {   // LED is active LOW
   for (int i = 0; i < n; i++) { digitalWrite(LED_PIN, LOW); delay(onMs); digitalWrite(LED_PIN, HIGH); delay(offMs); }
@@ -341,6 +388,8 @@ static void releaseHolds() {
   gpio_hold_dis((gpio_num_t)EPD_PWR);
   gpio_hold_dis((gpio_num_t)AUDIO_PWR);
   gpio_hold_dis((gpio_num_t)LED_PIN);
+  gpio_hold_dis((gpio_num_t)AMP_EN);
+  pinMode(AMP_EN, OUTPUT); digitalWrite(AMP_EN, LOW);
   pinMode(EPD_PWR, OUTPUT);
   pinMode(AUDIO_PWR, OUTPUT);
 }
@@ -349,11 +398,13 @@ static void releaseHolds() {
 static void goToSleep() {
   if (WiFi.getMode() != WIFI_OFF) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
   digitalWrite(LED_PIN, HIGH);
+  pinMode(AMP_EN, OUTPUT); digitalWrite(AMP_EN, LOW);   // speaker amp held off in sleep (was floating)
   board_div.POWEER_Audio_OFF();
   board_div.POWEER_EPD_OFF();
   gpio_hold_en((gpio_num_t)EPD_PWR);
   gpio_hold_en((gpio_num_t)AUDIO_PWR);
   gpio_hold_en((gpio_num_t)LED_PIN);
+  gpio_hold_en((gpio_num_t)AMP_EN);
   gpio_hold_en((gpio_num_t)VBAT_PWR);
   gpio_deep_sleep_hold_en();
   // Wake on either button (both active-low): gear = capture, power = off-check.
@@ -386,13 +437,9 @@ static void powerOff() {
 // Record one clip, flash CAPTURED, and hand it to the upload task. Returns false on a mic/memory error.
 static bool captureOnce() {
   showState("RECORDING", "press to stop", true, capy_recording);
-  if (!g_audioReady) {
-    board_div.POWEER_Audio_ON();
-    delay(20);
-    audio_bsp_init();
-    audio_play_init();
-    g_audioReady = true;
-  }
+  audioUp();
+  playNotes(SND_START, 2);
+  { static int16_t junk[2048]; audio_playback_read(junk, sizeof(junk)); }  // drop mic audio that heard the chirp
   size_t len = 0;
   uint8_t* wav = recordWav(len);
   digitalWrite(LED_PIN, HIGH);
@@ -437,8 +484,8 @@ static void runBackground() {
     }
     int ok = g_okCount, fail = g_failCount;
     if (ok != seenOk || fail != seenFail) {
-      if (fail != seenFail) { g_unsentCode = g_lastCode < 0 ? -g_lastCode : g_lastCode; ledBlink(2, 450, 300); }
-      else                  ledBlink(1, 400, 0);     // sent: one brief flash
+      if (fail != seenFail) { g_unsentCode = g_lastCode < 0 ? -g_lastCode : g_lastCode; playNotes(SND_FAIL, 2); ledBlink(2, 450, 300); }
+      else                  { playNotes(SND_SENT, 2); ledBlink(1, 400, 0); }   // sent: ding + one brief flash
       seenOk = ok; seenFail = fail;
     }
     if (g_pending <= 0) break;

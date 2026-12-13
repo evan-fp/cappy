@@ -1,6 +1,7 @@
-// Trimmed from Waveshare's 08_Audio_Test audio_bsp.c: record-only.
+// Trimmed from Waveshare's 08_Audio_Test audio_bsp.c.
 // Dropped i2s_music / i2s_echo / i2s_get_handle and the embedded-PCM externs,
-// which pull in the canon_pcm binary we don't ship. Kept init + mic read.
+// which pull in the canon_pcm binary we don't ship. Kept init, mic read and
+// speaker write (for Cappy's short UI sounds).
 #include <stdio.h>
 #include "audio_bsp.h"
 #include "freertos/FreeRTOS.h"
@@ -28,12 +29,19 @@ void audio_bsp_init(void)
 
 void audio_play_init(void)
 {
-  esp_codec_dev_set_in_gain(record, 45.0);   // ES7210 mic gain
+  esp_codec_dev_set_out_vol(playback, 70.0); // speaker volume (sounds are also scaled in capture.ino)
+  esp_codec_dev_set_in_gain(record, 45.0);   // mic gain
   esp_codec_dev_sample_info_t fs = {};
   fs.sample_rate = 16000;
   fs.channel = 2;
   fs.bits_per_sample = 16;
-  esp_codec_dev_open(record, &fs);           // open record only
+  esp_codec_dev_open(playback, &fs);         // same order as Waveshare's demo: playback, then record
+  esp_codec_dev_open(record, &fs);
+}
+
+void audio_speaker_write(void *data_ptr, uint32_t len)
+{
+  esp_codec_dev_write(playback, data_ptr, len);
 }
 
 void audio_playback_read(void *data_ptr, uint32_t len)
