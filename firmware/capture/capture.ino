@@ -48,7 +48,7 @@ static const int EPD_BUSY = 8, EPD_RST = 9, EPD_DC = 10, EPD_CS = 11, EPD_SCLK =
 static const gpio_num_t BOOT_BTN = GPIO_NUM_0;
 static const gpio_num_t PWR_BTN  = GPIO_NUM_18;   // power button; long-press powers off
 static const int SAMPLE_RATE = 16000;
-struct Note { uint16_t hz, hz2, ms; };   // tone sweeping hz -> hz2 (0 hz = gap); defined early for Arduino's prototypes   // one tone of a UI sound (defined early for Arduino's prototypes)
+struct Note { uint16_t hz; uint16_t ms; };   // one tone of a UI sound (defined early for Arduino's prototypes)
 
 WiFiMulti wifiMulti;
 board_power_bsp_t board_div(EPD_PWR, AUDIO_PWR, VBAT_PWR);
@@ -125,62 +125,47 @@ static int g_sentSlots[SLOT_COUNT]; static int g_sentSlotsN = 0;  // stored clip
 // ----------------------------- sounds ---------------------------------------
 // Short tones made in code, played on the onboard speaker. The amp is switched on
 // only for the sound itself. Sounds play only from the main thread, never while recording.
-static const float SOUND_LEVEL = 0.40f;      // 0..1 of full scale; raise for louder
-static uint32_t g_ampOnAt = 0; static bool g_ampOn = false;
-static void ampStart() { if (!g_ampOn) { digitalWrite(AMP_EN, HIGH); g_ampOn = true; g_ampOnAt = millis(); } }
-static void ampReady() { ampStart(); while (millis() - g_ampOnAt < 30) delay(1); }   // amp wake-up time
-static void ampOff()   { digitalWrite(AMP_EN, LOW); g_ampOn = false; }
+static const float SOUND_LEVEL = 0.30f;      // 0..1 of full scale; raise for louder
 static void audioUp() {
   if (g_audioReady) return;
   board_div.POWEER_Audio_ON();
   delay(20);
   audio_bsp_init();
   audio_play_init();
-  pinMode(AMP_EN, OUTPUT); ampOff();         // codec open turns the amp on: off until needed
+  pinMode(AMP_EN, OUTPUT); digitalWrite(AMP_EN, LOW);   // codec open turns the amp on: off until needed
   g_audioReady = true;
 }
-// Queue the notes on the speaker. Returns once queued; the last ~90 ms are still playing.
-static void writeNotes(const Note* notes, int n) {
+static void playNotes(const Note* notes, int n) {
   audioUp();
-  ampReady();
   const int FR = 256;                        // frames per write
   static int16_t buf[FR * 2];
+  digitalWrite(AMP_EN, HIGH);
+  delay(5);                                  // amp start-up
   float phase = 0;
   for (int k = 0; k < n; k++) {
     int total = (int)notes[k].ms * SAMPLE_RATE / 1000;
-    int attack = SAMPLE_RATE / 200, release = total / 3;   // 5 ms in, soft tail
+    int attack = SAMPLE_RATE / 200, release = total / 2;   // 5 ms in, soft half-note tail
+    float step = 2.0f * PI * notes[k].hz / SAMPLE_RATE;
     for (int done = 0; done < total; ) {
       int f = min(FR, total - done);
       for (int i = 0; i < f; i++, done++) {
-        int16_t v = 0;
-        if (notes[k].hz) {
-          float env = 1.0f;
-          if (done < attack) env = (float)done / attack;
-          else if (done > total - release) env = (float)(total - done) / release;
-          float hz = notes[k].hz + (float)(notes[k].hz2 - notes[k].hz) * done / total;   // sweep
-          v = (int16_t)(sinf(phase) * env * SOUND_LEVEL * 32767.0f);
-          phase += 2.0f * PI * hz / SAMPLE_RATE; if (phase > 2.0f * PI) phase -= 2.0f * PI;
-        }
+        float env = 1.0f;
+        if (done < attack) env = (float)done / attack;
+        else if (done > total - release) env = (float)(total - done) / release;
+        int16_t v = (int16_t)(sinf(phase) * env * SOUND_LEVEL * 32767.0f);
+        phase += step; if (phase > 2.0f * PI) phase -= 2.0f * PI;
         buf[i * 2] = v; buf[i * 2 + 1] = v;
       }
       audio_speaker_write(buf, f * 4);
     }
   }
+  memset(buf, 0, sizeof(buf));               // flush silence so the I2S buffers don't loop a tone
+  for (int i = 0; i < 6; i++) audio_speaker_write(buf, sizeof(buf));
+  digitalWrite(AMP_EN, LOW);
 }
-// Play and wait until the sound has really left the speaker, then cut the amp.
-static void playNotes(const Note* notes, int n) {
-  writeNotes(notes, n);
-  // Push real silence through after the sound. Waiting alone was not enough on the
-  // device: the tail of the sound only plays once more data follows it.
-  static int16_t quiet[256 * 2];
-  for (int i = 0; i < 8; i++) audio_speaker_write(quiet, sizeof(quiet));   // 128 ms
-  delay(20);
-  ampOff();
-}
-static const Note SND_START[] = { {1200, 2000, 90} };                       // one rising chirp: recording
-static const Note SND_STOP[]  = { {2000, 1200, 90} };                       // one falling chirp: stopped
-static const Note SND_SENT[]  = { {1568, 1568, 80}, {0, 0, 60}, {2093, 2093, 80} };   // two chirps up: sent
-static const Note SND_FAIL[]  = { {1568, 1568, 80}, {0, 0, 60}, {1047, 1047, 80} };   // two chirps down: failed
+static const Note SND_START[] = { {1320, 45}, {1760, 70} };            // quick rising chirp
+static const Note SND_SENT[]  = { {1568, 70}, {2093, 160} };           // soft rising ding
+static const Note SND_FAIL[]  = { {660, 120}, {440, 220} };            // low falling tone
 
 static void ledBlink(int n, int onMs, int offMs) {   // LED is active LOW
   for (int i = 0; i < n; i++) { digitalWrite(LED_PIN, LOW); delay(onMs); digitalWrite(LED_PIN, HIGH); delay(offMs); }
@@ -313,14 +298,6 @@ static uint8_t* recordWav(size_t& outLen) {
   uint32_t t0 = millis();
   const uint32_t MIN_MS = 400;                // ignore a stop in the first moment
 
-  // Fast, honest start: read one small block to prove the mic is delivering audio,
-  // then chirp, then throw away what the mic heard during the chirp.
-  ampStart();                                 // amp wakes while the mic proves itself
-  audio_playback_read(stereo, 1024);          // 16 ms of audio: the mic is live
-  writeNotes(SND_START, 1);                   // chirp: recording
-  audio_playback_read(stereo, STEREO_CHUNK);  // 128 ms while the chirp plays out: dropped
-  ampOff();
-
   int chunk = 0; bool ledOn = true;
   digitalWrite(LED_PIN, LOW);                 // recording: LED blinks ~2x a second
   while (got < maxWant) {
@@ -337,7 +314,6 @@ static uint8_t* recordWav(size_t& outLen) {
     }
   }
   free(stereo);
-  playNotes(SND_STOP, 1);                     // chirp: stopped
   g_hitLimit = (got >= maxWant);
   size_t monoBytes = got * 2;
   wavHeader(buf, monoBytes);
@@ -438,9 +414,7 @@ static void goToSleep() {
   esp_deep_sleep_start();
 }
 
-static bool g_displayReady = false;
 static void displayOn() {
-  g_displayReady = true;
   board_div.POWEER_EPD_ON();
   delay(10);
   SPI.begin(EPD_SCLK, -1, EPD_MOSI, EPD_CS);
@@ -461,29 +435,14 @@ static void powerOff() {
 
 // ----------------------------- capture --------------------------------------
 // Record one clip, flash CAPTURED, and hand it to the upload task. Returns false on a mic/memory error.
-// The RECORDING screen draws on core 0 while the mic starts on core 1, so the
-// e-paper refresh (about half a second) no longer delays recording.
-static volatile bool g_drawBusy = false;
-static void drawRecordingTask(void*) {
-  if (!g_displayReady) displayOn();
-  showState("RECORDING", "press to stop", true, capy_recording);
-  g_drawBusy = false;
-  vTaskDelete(nullptr);
-}
-static void waitDraw() { while (g_drawBusy) delay(5); }
 static bool captureOnce() {
-  digitalWrite(LED_PIN, LOW);                 // LED on at once; screen follows
-  g_drawBusy = true;
-  if (xTaskCreatePinnedToCore(drawRecordingTask, "draw", 8192, nullptr, 1, nullptr, 0) != pdPASS) {
-    g_drawBusy = false;
-    if (!g_displayReady) displayOn();
-    showState("RECORDING", "press to stop", true, capy_recording);
-  }
+  showState("RECORDING", "press to stop", true, capy_recording);
   audioUp();
+  playNotes(SND_START, 2);
+  { static int16_t junk[2048]; audio_playback_read(junk, sizeof(junk)); }  // drop mic audio that heard the chirp
   size_t len = 0;
-  uint8_t* wav = recordWav(len);              // chirps once the mic is live
+  uint8_t* wav = recordWav(len);
   digitalWrite(LED_PIN, HIGH);
-  waitDraw();
   if (!wav) {
     showState("MIC ERROR", "", false, capy_failed);
     ledBlink(2, 450, 300);
@@ -525,8 +484,8 @@ static void runBackground() {
     }
     int ok = g_okCount, fail = g_failCount;
     if (ok != seenOk || fail != seenFail) {
-      if (fail != seenFail) { g_unsentCode = g_lastCode < 0 ? -g_lastCode : g_lastCode; playNotes(SND_FAIL, 3); ledBlink(2, 450, 300); }
-      else                  { playNotes(SND_SENT, 3); ledBlink(1, 400, 0); }   // sent: ding + one brief flash
+      if (fail != seenFail) { g_unsentCode = g_lastCode < 0 ? -g_lastCode : g_lastCode; playNotes(SND_FAIL, 2); ledBlink(2, 450, 300); }
+      else                  { playNotes(SND_SENT, 2); ledBlink(1, 400, 0); }   // sent: ding + one brief flash
       seenOk = ok; seenFail = fail;
     }
     if (g_pending <= 0) break;
@@ -551,6 +510,7 @@ static void runBackground() {
 void setup() {
   setCpuFrequencyMhz(80);                  // battery: 80 MHz is enough for audio, Wi-Fi and the display
   Serial.begin(115200);
+  delay(100);
   releaseHolds();
   pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, HIGH);
   pinMode(BOOT_BTN, INPUT_PULLUP);
@@ -563,7 +523,6 @@ void setup() {
   uint64_t st = (cause == ESP_SLEEP_WAKEUP_EXT1) ? esp_sleep_get_ext1_wakeup_status() : 0;
   bool gearWoke = st & (1ULL << BOOT_BTN);
   bool pwrWoke  = st & (1ULL << PWR_BTN);
-  if (gearWoke) digitalWrite(LED_PIN, LOW);  // instant feedback: LED on the moment we wake for a capture
 
   if (cause != ESP_SLEEP_WAKEUP_EXT1) {
     // Fresh power-on (after flashing or plugging in): show the home screen, then sleep.
@@ -589,7 +548,7 @@ void setup() {
   }
 
   // Gear woke us -> capture, then send in the background with the home screen up.
-  // The display comes up inside captureOnce, alongside the mic.
+  displayOn();
   startUploader();
   captureOnce();
   enqueueStored();                         // anything left from earlier goes out too
